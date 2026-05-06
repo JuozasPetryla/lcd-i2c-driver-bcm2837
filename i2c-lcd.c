@@ -31,6 +31,7 @@
 #define LCD_DATA 	1
 
 #define DEVICE_NAME	"my_lcd"
+#define LCD_MAX_INPUT	127
 
 
 enum commands string_to_command(const char *str);
@@ -47,7 +48,10 @@ static int lcd_write_nibble(struct i2c_client *client, u8 nibble, u8 mode);
 static int lcd_send_byte(struct i2c_client *client, u8 byte, u8 flags);
 static int lcd_write_raw(struct i2c_client *client, u8 data);
 
+static int lcd_set_cursor(struct i2c_client *client, const char *data, size_t data_len);
+static int lcd_print(struct i2c_client *client, const char *data, size_t data_len);
 static int lcd_command(struct i2c_client *client, u8 cmd);
+static int lcd_repeat_command(struct i2c_client *client, const char *string_count, u8 cmd);
 static int lcd_data(struct i2c_client *client, u8 data);
 
 enum commands {
@@ -215,7 +219,6 @@ static bool lcd_match_lt_char(const char *s, size_t len, u8 *lcd_code, size_t *u
 
 static int lcd_command_orchestrate(struct i2c_client *client, char *cmd_str, char *data, size_t data_len)
 {
-	int ret = 0;
 	enum commands cmd = string_to_command(cmd_str);
 
 	switch (cmd) {
@@ -223,46 +226,10 @@ static int lcd_command_orchestrate(struct i2c_client *client, char *cmd_str, cha
 			return lcd_command(client, 0x01);
 		case HOME:
 			return lcd_command(client, 0x02);
-		case PRINT: {
-			size_t i = 0;
-
-			while (i < data_len) {
-				u8 data_byte;
-				size_t used;
-
-				if (lcd_match_lt_char(&data[i], data_len - i, &data_byte, &used)) {
-					i += used;
-				} else {
-					data_byte = (u8)data[i];
-					i++;
-				}
-
-				ret = lcd_data(client, data_byte);
-				if (ret < 0) {
-					pr_err("Failed to send data to LCD\n");
-					return ret;
-				}
-			}
-
-			return ret;
-		}
-		case SET_CURSOR: {
-			if (!data || data_len < 2)
-				return -EINVAL;
-
-			int row, col;
-			if (sscanf(data, "%d,%d", &row, &col) != 2)
-				return -EINVAL;
-
-			if (row < 0 || row > 1)
-				return -EINVAL;
-
-			if (col < 0 || col > 15)
-				return -EINVAL;
-
-			static const u8 row_offsets[] = { 0x00, 0x40 };
-			return lcd_command(client, 0x80 | (row_offsets[row] + col));
-		}
+		case PRINT:
+			return lcd_print(client, data, data_len);
+		case SET_CURSOR:
+			return lcd_set_cursor(client, data, data_len);
 		case DISPLAY_ON:
 			return lcd_command(client, 0x0C);
 		case DISPLAY_OFF:
@@ -273,10 +240,16 @@ static int lcd_command_orchestrate(struct i2c_client *client, char *cmd_str, cha
 			return lcd_command(client, 0x0C);
 		case CURSOR_BLINK:
 			return lcd_command(client, 0x0F);
-		case DISPLAY_LEFT:
+		case DISPLAY_LEFT: {
+			if (data)
+				return lcd_repeat_command(client, data, 0x18);
 			return lcd_command(client, 0x18);
-		case DISPLAY_RIGHT:
+		}
+		case DISPLAY_RIGHT: {
+			if (data)
+				return lcd_repeat_command(client, data, 0x1C);
 			return lcd_command(client, 0x1C);
+		}
 		case BACKLIGHT_ON:
 			return i2c_smbus_write_byte(client, LCD_BL);
 		case BACKLIGHT_OFF:
@@ -308,7 +281,7 @@ static ssize_t lcd_write_user(struct file *file, const char __user *buf, size_t 
 	if (!lcd || !lcd->client)
 		return -ENODEV;
 
-	len = min_t(size_t, count, 127);
+	len = min_t(size_t, count, LCD_MAX_INPUT);
 
 	kbuf = memdup_user_nul(buf, len);
 	if (IS_ERR(kbuf))
@@ -322,10 +295,8 @@ static ssize_t lcd_write_user(struct file *file, const char __user *buf, size_t 
 	colon = strchr(kbuf, ':');
 	if (colon) {
 		*colon = '\0';
-		pr_info("cmd='%s', data='%s'\n", kbuf, colon + 1);
 		ret = lcd_command_orchestrate(lcd->client, kbuf, colon + 1, strlen(colon + 1));
 	} else {
-		pr_info("cmd='%s', no data\n", kbuf);
 		ret = lcd_command_orchestrate(lcd->client, kbuf, NULL, 0);
 	}
 
@@ -336,6 +307,71 @@ static ssize_t lcd_write_user(struct file *file, const char __user *buf, size_t 
 }
 
 // WRITE MODE WRAPPERS
+
+static int lcd_set_cursor(struct i2c_client *client, const char *data, size_t data_len)
+{
+	if (!data || data_len < 2)
+		return -EINVAL;
+
+	int row, col;
+	if (sscanf(data, "%d,%d", &row, &col) != 2)
+		return -EINVAL;
+
+	if (row < 0 || row > 1)
+		return -EINVAL;
+
+	if (col < 0 || col > 15)
+		return -EINVAL;
+
+	static const u8 row_offsets[] = { 0x00, 0x40 };
+	return lcd_command(client, 0x80 | (row_offsets[row] + col));
+}
+
+static int lcd_print(struct i2c_client *client, const char *data, size_t data_len) 
+{
+	int ret = 0;
+
+	size_t i = 0;
+
+	while (i < data_len) {
+		u8 data_byte;
+		size_t used;
+
+		if (lcd_match_lt_char(&data[i], data_len - i, &data_byte, &used)) {
+			i += used;
+		} else {
+			data_byte = (u8)data[i];
+			i++;
+		}
+
+		ret = lcd_data(client, data_byte);
+		if (ret < 0) {
+			pr_err("Failed to send data to LCD\n");
+			return ret;
+		}
+	}
+
+	return ret;
+}
+
+static int lcd_repeat_command(struct i2c_client *client, const char *string_count, u8 cmd)
+{
+	int ret = 0;
+
+	int count;
+	if (sscanf(string_count, "%d", &count) != 1)
+		return -EINVAL;
+
+	for (int i = 0; i < count; i++) {
+		ret = lcd_command(client, cmd);
+		if (ret < 0) {
+			pr_err("Failed to perform repeat LCD cmd %u\n", cmd);
+			return ret;
+		}
+	}
+	
+	return ret;
+}
 
 static int lcd_command(struct i2c_client *client, u8 cmd)
 {
