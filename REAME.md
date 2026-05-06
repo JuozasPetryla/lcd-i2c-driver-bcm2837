@@ -35,8 +35,8 @@ You can echo such commands to the LCD device:
 - `'cursor_on'`
 - `'cursor_off'`
 - `'cursor_blink'`
-- `'display_left'`
-- `'display_right'`
+- `'display_left'` or `'display_left:{cmd_count}'`
+- `'display_right'` or `'display_right:{cmd_count}'`
 - `'backlight_on'`
 - `'backlight_off'`
 
