@@ -32,7 +32,12 @@
 
 #define DEVICE_NAME	"my_lcd"
 
+
 enum commands string_to_command(const char *str);
+
+static int lcd_create_char(struct i2c_client *client, u8 slot, const u8 glyph[8]);
+static const char *lt_upper_utf8(const char *s);
+static bool lcd_match_lt_char(const char *s, size_t len, u8 *lcd_code, size_t *used);
 
 static ssize_t lcd_write_user(struct file *file, const char __user *buf, size_t count, loff_t *ppos);
 static int lcd_open_user(struct inode *inode, struct file *file);
@@ -62,6 +67,19 @@ enum commands {
 	INVALID_COMMAND
 };
 
+struct lcd_dev {
+	struct i2c_client *client;
+	struct miscdevice miscdev;
+	struct mutex lock;
+};
+
+static const struct file_operations lcd_fops = {
+	.owner = THIS_MODULE,
+	.write = lcd_write_user,
+	.open = lcd_open_user,
+};
+
+
 enum commands string_to_command(const char *str)
 {
     if (strcmp(str, "clear") == 0) return CLEAR;
@@ -81,18 +99,117 @@ enum commands string_to_command(const char *str)
     return INVALID_COMMAND;
 }
 
+// LITHUANIAN CHAR MATCHIN
 
-struct lcd_dev {
-	struct i2c_client *client;
-	struct miscdevice miscdev;
-	struct mutex lock;
+struct lcd_glyph {
+	const char *utf8;
+	u8 slot;
+	u8 pattern[8];
 };
 
-static const struct file_operations lcd_fops = {
-	.owner = THIS_MODULE,
-	.write = lcd_write_user,
-	.open = lcd_open_user,
+static const struct lcd_glyph lt_glyphs[] = {
+	{
+		.utf8 = "Ą",
+		.slot = 0,
+		.pattern = { 0x04, 0x0A, 0x11, 0x1F, 0x11, 0x11, 0x02, 0x01 },
+	},
+	{
+		.utf8 = "Č",
+		.slot = 1,
+		.pattern = { 0x0A, 0x04, 0x0E, 0x10, 0x10, 0x10, 0x0E, 0x00 },
+	},
+	{
+		.utf8 = "Ę",
+		.slot = 2,
+		.pattern = { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F, 0x01 },
+	},
+	{
+		.utf8 = "Ė",
+		.slot = 3,
+		.pattern = { 0x04, 0x00, 0x1F, 0x10, 0x1F, 0x10, 0x1F, 0x00 },
+	},
+	{
+		.utf8 = "Į",
+		.slot = 4,
+		.pattern = { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E, 0x02 },
+	},
+	{
+		.utf8 = "Š",
+		.slot = 5,
+		.pattern = { 0x0A, 0x04, 0x0F, 0x10, 0x0E, 0x01, 0x1E, 0x00 },
+	},
+	{
+		.utf8 = "Ų",
+		.slot = 6,
+		.pattern = { 0x00, 0x11, 0x11, 0x11, 0x11, 0x13, 0x0D, 0x01 },
+	},
+	{
+		.utf8 = "Ž",
+		.slot = 7,
+		.pattern = { 0x0A, 0x04, 0x1F, 0x02, 0x04, 0x08, 0x1F, 0x00 },
+	},
 };
+
+static int lcd_create_char(struct i2c_client *client, u8 slot, const u8 glyph[8])
+{
+	int ret;
+
+	if (slot > 7)
+		return -EINVAL;
+
+	ret = lcd_command(client, 0x40 | (slot << 3));
+	if (ret < 0)
+		return ret;
+
+	for (int i = 0; i < 8; i++) {
+		ret = lcd_data(client, glyph[i]);
+		if (ret < 0)
+			return ret;
+	}
+
+	return lcd_command(client, 0x80);
+}
+
+static const char *lt_upper_utf8(const char *s)
+{
+	if (memcmp(s, "ą", 2) == 0) return "Ą";
+	if (memcmp(s, "č", 2) == 0) return "Č";
+	if (memcmp(s, "ę", 2) == 0) return "Ę";
+	if (memcmp(s, "ė", 2) == 0) return "Ė";
+	if (memcmp(s, "į", 2) == 0) return "Į";
+	if (memcmp(s, "š", 2) == 0) return "Š";
+	if (memcmp(s, "ų", 2) == 0) return "Ų";
+	if (memcmp(s, "ž", 2) == 0) return "Ž";
+
+	return s;
+}
+
+static bool lcd_match_lt_char(const char *s, size_t len, u8 *lcd_code, size_t *used)
+{
+	size_t i;
+
+	if (len >= 2 &&
+	    (memcmp(s, "ū", 2) == 0 || memcmp(s, "Ū", 2) == 0)) {
+		*lcd_code = 'U';
+		*used = 2;
+		return true;
+	}
+
+	s = lt_upper_utf8(s);
+
+	for (i = 0; i < ARRAY_SIZE(lt_glyphs); i++) {
+		size_t utf8_len = strlen(lt_glyphs[i].utf8);
+
+		if (len >= utf8_len &&
+		    memcmp(s, lt_glyphs[i].utf8, utf8_len) == 0) {
+			*lcd_code = lt_glyphs[i].slot;
+			*used = utf8_len;
+			return true;
+		}
+	}
+
+	return false;
+}
 
 // USER INPUT HANDLING
 
@@ -107,16 +224,26 @@ static int lcd_command_orchestrate(struct i2c_client *client, char *cmd_str, cha
 		case HOME:
 			return lcd_command(client, 0x02);
 		case PRINT: {
-			if (!data)
-				return -EINVAL;
+			size_t i = 0;
 
-			for (size_t i = 0; i < data_len; i++) {
-				ret = lcd_data(client, data[i]);
+			while (i < data_len) {
+				u8 data_byte;
+				size_t used;
+
+				if (lcd_match_lt_char(&data[i], data_len - i, &data_byte, &used)) {
+					i += used;
+				} else {
+					data_byte = (u8)data[i];
+					i++;
+				}
+
+				ret = lcd_data(client, data_byte);
 				if (ret < 0) {
-					pr_err("Failed to send data to LCD");
+					pr_err("Failed to send data to LCD\n");
 					return ret;
 				}
 			}
+
 			return ret;
 		}
 		case SET_CURSOR: {
@@ -276,6 +403,20 @@ static int lcd_send_byte(struct i2c_client *client, u8 byte, u8 flags)
 
 // INITIALIZATION
 
+static int lcd_load_lt_glyphs(struct i2c_client *client)
+{
+	int ret;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(lt_glyphs); i++) {
+		ret = lcd_create_char(client, lt_glyphs[i].slot, lt_glyphs[i].pattern);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int lcd_hw_init(struct i2c_client *client)
 {
 	int ret;
@@ -314,6 +455,10 @@ static int lcd_hw_init(struct i2c_client *client)
 		return ret;
 	ret = lcd_command(client, 0x01);
 	if (ret < 0) 
+		return ret;
+
+	ret = lcd_load_lt_glyphs(client);
+	if (ret < 0)
 		return ret;
 
 	return 0;
