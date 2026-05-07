@@ -75,6 +75,7 @@ struct lcd_dev {
 	struct i2c_client *client;
 	struct miscdevice miscdev;
 	struct mutex lock;
+	struct delayed_work scroll_work;
 };
 
 static const struct file_operations lcd_fops = {
@@ -82,7 +83,6 @@ static const struct file_operations lcd_fops = {
 	.write = lcd_write_user,
 	.open = lcd_open_user,
 };
-
 
 enum commands string_to_command(const char *str)
 {
@@ -306,7 +306,23 @@ static ssize_t lcd_write_user(struct file *file, const char __user *buf, size_t 
 	return ret < 0 ? ret : count;
 }
 
-// WRITE MODE WRAPPERS
+// DISPLAY SCROLL WORKER
+
+static void scroll_worker(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct lcd_dev *data = container_of(dwork, struct lcd_dev, scroll_work);
+
+	mutex_lock(&data->lock);
+
+	lcd_command(data->client, 0x18);
+
+	schedule_delayed_work(&data->scroll_work, secs_to_jiffies(1));
+
+	mutex_unlock(&data->lock);
+}
+
+// MODE WRAPPERS
 
 static int lcd_set_cursor(struct i2c_client *client, const char *data, size_t data_len)
 {
@@ -320,7 +336,7 @@ static int lcd_set_cursor(struct i2c_client *client, const char *data, size_t da
 	if (row < 0 || row > 1)
 		return -EINVAL;
 
-	if (col < 0 || col > 15)
+	if (col < 0 || col > 40)
 		return -EINVAL;
 
 	static const u8 row_offsets[] = { 0x00, 0x40 };
@@ -329,6 +345,8 @@ static int lcd_set_cursor(struct i2c_client *client, const char *data, size_t da
 
 static int lcd_print(struct i2c_client *client, const char *data, size_t data_len) 
 {
+	struct lcd_dev *lcd = i2c_get_clientdata(client);
+
 	int ret = 0;
 
 	size_t i = 0;
@@ -337,6 +355,46 @@ static int lcd_print(struct i2c_client *client, const char *data, size_t data_le
 		u8 data_byte;
 		size_t used;
 
+		if (i == 16) {
+			ret = lcd_set_cursor(client, "1,0", 3);
+			if (ret < 0) {
+				pr_err("Failed to set cursor to newline\n");
+				return ret;
+			}
+		}
+
+		if (i == 32) {
+			ret = lcd_set_cursor(client, "0,16", 3);
+			if (ret < 0) {
+				pr_err("Failed to set cursor to newline\n");
+				return ret;
+			}
+		}
+
+		if (i == 48) {
+			ret = lcd_set_cursor(client, "1,16", 3);
+			if (ret < 0) {
+				pr_err("Failed to set cursor to newline\n");
+				return ret;
+			}
+		}
+
+		if (i == 64) {
+			ret = lcd_set_cursor(client, "0,32", 3);
+			if (ret < 0) {
+				pr_err("Failed to set cursor to newline\n");
+				return ret;
+			}
+		}
+
+		if (i == 72) {
+			ret = lcd_set_cursor(client, "1,32", 3);
+			if (ret < 0) {
+				pr_err("Failed to set cursor to newline\n");
+				return ret;
+			}
+		}
+	
 		if (lcd_match_lt_char(&data[i], data_len - i, &data_byte, &used)) {
 			i += used;
 		} else {
@@ -351,7 +409,9 @@ static int lcd_print(struct i2c_client *client, const char *data, size_t data_le
 		}
 	}
 
-	return ret;
+	schedule_delayed_work(&lcd->scroll_work, 2);
+
+	return 0;
 }
 
 static int lcd_repeat_command(struct i2c_client *client, const char *string_count, u8 cmd)
@@ -514,6 +574,7 @@ static int lcd_probe(struct i2c_client *client)
 	lcd->client = client;
 	mutex_init(&lcd->lock);
 	i2c_set_clientdata(client, lcd);
+	INIT_DELAYED_WORK(&lcd->scroll_work, scroll_worker);
 
 	const char *label;
 	if (!of_property_read_string(client->dev.of_node, "label", &label)) {
